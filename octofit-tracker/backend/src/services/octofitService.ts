@@ -51,16 +51,70 @@ export async function listTeams() {
   return Team.find().lean();
 }
 
-export async function createTeam(_input: unknown) {
-  throw Object.assign(new Error('Team validation is not implemented yet'), { status: 501 });
+export async function createTeam(input: unknown) {
+  if (!isRecord(input)) {
+    throw Object.assign(new Error('Team details are required'), { status: 400 });
+  }
+
+  const { name, mascot } = input;
+  const members = input.members ?? [];
+  if (
+    typeof name !== 'string'
+    || !name.trim()
+    || typeof mascot !== 'string'
+    || !mascot.trim()
+    || !Array.isArray(members)
+    || !members.every((member) => typeof member === 'string' && Types.ObjectId.isValid(member))
+  ) {
+    throw Object.assign(new Error('A team name, mascot, and valid member IDs are required'), { status: 400 });
+  }
+
+  const memberIds = [...new Set(members.filter((member): member is string => typeof member === 'string'))];
+  if (memberIds.length > 0) {
+    const memberCount = await User.countDocuments({ _id: { $in: memberIds } });
+    if (memberCount !== memberIds.length) {
+      throw Object.assign(new Error('One or more team members were not found'), { status: 404 });
+    }
+  }
+
+  return Team.create({ name, mascot, members: memberIds });
 }
 
 export async function getLeaderboard() {
-  return [];
+  const [teams, totals] = await Promise.all([
+    Team.find().select('name').lean(),
+    Activity.aggregate<{ _id: Types.ObjectId; totalPoints: number }>([
+      { $group: { _id: '$team', totalPoints: { $sum: '$points' } } },
+    ]),
+  ]);
+  const pointsByTeam = new Map(totals.map(({ _id, totalPoints }) => [_id.toString(), totalPoints]));
+  return teams
+    .map(({ _id, name }) => ({
+      teamName: name,
+      totalPoints: pointsByTeam.get(_id.toString()) ?? 0,
+    }))
+    .sort((left, right) => right.totalPoints - left.totalPoints)
+    .map((entry, index) => ({ ...entry, rank: index + 1 }));
 }
 
-export async function suggestWorkouts(_userEmail: string) {
-  return Workout.find().limit(1).lean();
+export async function suggestWorkouts(userEmail: string) {
+  const user = await User.findOne({ email: userEmail }).select('_id fitnessGoal').lean();
+  if (!user) {
+    throw Object.assign(new Error('User was not found'), { status: 404 });
+  }
+
+  const recentActivity = await Activity.findOne({ user: user._id })
+    .sort({ occurredAt: -1 })
+    .select('type')
+    .lean();
+  const focus = user.fitnessGoal || recentActivity?.type;
+  if (!focus) return [];
+
+  const workouts = await Workout.find({ focus }).lean();
+  const reason = recentActivity
+    ? `Recommended for your ${focus} goal and recent ${recentActivity.type} activity.`
+    : `Recommended for your ${focus} goal.`;
+  return workouts.map((workout) => ({ ...workout, reason }));
 }
 
 export { User };
